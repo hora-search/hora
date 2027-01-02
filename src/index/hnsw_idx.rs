@@ -241,16 +241,21 @@ impl<E: node::FloatElement, T: node::IdxType> HNSWIndex<E, T> {
     }
 
     fn get_distance_from_vec(&self, x: &node::Node<E, T>, y: &node::Node<E, T>) -> E {
-        return metrics::metric(x.vectors(), y.vectors(), self.mt).unwrap();
+        metrics::metric(x.vectors(), y.vectors(), self.mt).unwrap()
+    }
+
+    #[inline]
+    fn get_distance_from_slice(&self, x: &[E], y: &[E]) -> E {
+        metrics::metric(x, y, self.mt).unwrap()
     }
 
     fn get_distance_from_id(&self, x: usize, y: usize) -> E {
-        return metrics::metric(
+        metrics::metric(
             self.get_data(x).vectors(),
             self.get_data(y).vectors(),
             self.mt,
         )
-        .unwrap();
+        .unwrap()
     }
 
     fn search_layer_with_candidate(
@@ -262,56 +267,55 @@ impl<E: node::FloatElement, T: node::IdxType> HNSWIndex<E, T> {
         ef: usize,
         has_deletion: bool,
     ) -> BinaryHeap<Neighbor<E, usize>> {
-        let mut candidates: BinaryHeap<Neighbor<E, usize>> = BinaryHeap::new();
-        let mut top_candidates: BinaryHeap<Neighbor<E, usize>> = BinaryHeap::new();
+        let search_vec = search_data.vectors();
+        let mut candidates: BinaryHeap<Neighbor<E, usize>> = BinaryHeap::with_capacity(ef + 1);
+        let mut top_candidates: BinaryHeap<Neighbor<E, usize>> = BinaryHeap::with_capacity(ef + 1);
         for neighbor in sorted_candidates.iter() {
             let root = neighbor.idx();
             if !has_deletion || !self.is_deleted(root) {
-                let dist = self.get_distance_from_vec(self.get_data(root), search_data);
+                let dist = self.get_distance_from_slice(self.get_data(root).vectors(), search_vec);
                 top_candidates.push(Neighbor::new(root, dist));
                 candidates.push(Neighbor::new(root, -dist));
             } else {
-                candidates.push(Neighbor::new(root, -E::max_value()))
+                candidates.push(Neighbor::new(root, -E::max_value()));
             }
             visited_id.insert(root);
         }
-        let mut lower_bound = if top_candidates.is_empty() {
-            E::max_value() //max dist in top_candidates
+        let mut lower_bound = if let Some(worst) = top_candidates.peek() {
+            worst._distance
         } else {
-            top_candidates.peek().unwrap()._distance
+            E::max_value() //max dist in top_candidates
         };
 
-        while !candidates.is_empty() {
-            let cur_neigh = candidates.peek().unwrap();
+        while let Some(cur_neigh) = candidates.peek() {
             let cur_dist = -cur_neigh._distance;
-            let cur_id = cur_neigh.idx();
-            candidates.pop();
             if cur_dist > lower_bound {
                 break;
             }
+            let cur_id = cur_neigh.idx();
+            candidates.pop();
             let cur_neighbors = self.get_neighbor(cur_id, level).read().unwrap();
-            cur_neighbors.iter().for_each(|neigh| {
-                if visited_id.contains(*neigh) {
-                    return;
+            for &neigh in cur_neighbors.iter() {
+                if visited_id.put(neigh) {
+                    continue;
                 }
-                visited_id.insert(*neigh);
-                let dist = self.get_distance_from_vec(self.get_data(*neigh), search_data);
+                let dist = self.get_distance_from_slice(self.get_data(neigh).vectors(), search_vec);
                 if top_candidates.len() < ef || dist < lower_bound {
-                    candidates.push(Neighbor::new(*neigh, -dist));
+                    candidates.push(Neighbor::new(neigh, -dist));
 
-                    if !self.is_deleted(*neigh) {
-                        top_candidates.push(Neighbor::new(*neigh, dist))
+                    if !has_deletion || !self.is_deleted(neigh) {
+                        if top_candidates.len() < ef {
+                            top_candidates.push(Neighbor::new(neigh, dist));
+                        } else if let Some(mut worst) = top_candidates.peek_mut() {
+                            *worst = Neighbor::new(neigh, dist);
+                        }
                     }
 
-                    if top_candidates.len() > ef {
-                        top_candidates.pop();
-                    }
-
-                    if !top_candidates.is_empty() {
-                        lower_bound = top_candidates.peek().unwrap()._distance;
+                    if let Some(worst) = top_candidates.peek() {
+                        lower_bound = worst._distance;
                     }
                 }
-            });
+            }
         }
 
         top_candidates
@@ -320,58 +324,56 @@ impl<E: node::FloatElement, T: node::IdxType> HNSWIndex<E, T> {
     fn search_layer(
         &self,
         root: usize,
-        search_data: &node::Node<E, T>,
+        search_vec: &[E],
         level: usize,
         ef: usize,
         has_deletion: bool,
     ) -> BinaryHeap<Neighbor<E, usize>> {
         let mut visited_id = FixedBitSet::with_capacity(self._nodes.len());
-        let mut top_candidates: BinaryHeap<Neighbor<E, usize>> = BinaryHeap::new();
-        let mut candidates: BinaryHeap<Neighbor<E, usize>> = BinaryHeap::new();
+        let mut top_candidates: BinaryHeap<Neighbor<E, usize>> = BinaryHeap::with_capacity(ef + 1);
+        let mut candidates: BinaryHeap<Neighbor<E, usize>> = BinaryHeap::with_capacity(ef + 1);
         let mut lower_bound: E;
 
         if !has_deletion || !self.is_deleted(root) {
-            let dist = self.get_distance_from_vec(self.get_data(root), search_data);
+            let dist = self.get_distance_from_slice(self.get_data(root).vectors(), search_vec);
             top_candidates.push(Neighbor::new(root, dist));
             candidates.push(Neighbor::new(root, -dist));
             lower_bound = dist;
         } else {
             lower_bound = E::max_value(); //max dist in top_candidates
-            candidates.push(Neighbor::new(root, -lower_bound))
+            candidates.push(Neighbor::new(root, -lower_bound));
         }
         visited_id.insert(root);
 
-        while !candidates.is_empty() {
-            let cur_neigh = candidates.peek().unwrap();
+        while let Some(cur_neigh) = candidates.peek() {
             let cur_dist = -cur_neigh._distance;
-            let cur_id = cur_neigh.idx();
-            candidates.pop();
             if cur_dist > lower_bound {
                 break;
             }
+            let cur_id = cur_neigh.idx();
+            candidates.pop();
             let cur_neighbors = self.get_neighbor(cur_id, level).read().unwrap();
-            cur_neighbors.iter().for_each(|neigh| {
-                if visited_id.contains(*neigh) {
-                    return;
+            for &neigh in cur_neighbors.iter() {
+                if visited_id.put(neigh) {
+                    continue;
                 }
-                visited_id.insert(*neigh);
-                let dist = self.get_distance_from_vec(self.get_data(*neigh), search_data);
+                let dist = self.get_distance_from_slice(self.get_data(neigh).vectors(), search_vec);
                 if top_candidates.len() < ef || dist < lower_bound {
-                    candidates.push(Neighbor::new(*neigh, -dist));
+                    candidates.push(Neighbor::new(neigh, -dist));
 
-                    if !self.is_deleted(*neigh) {
-                        top_candidates.push(Neighbor::new(*neigh, dist))
+                    if !has_deletion || !self.is_deleted(neigh) {
+                        if top_candidates.len() < ef {
+                            top_candidates.push(Neighbor::new(neigh, dist));
+                        } else if let Some(mut worst) = top_candidates.peek_mut() {
+                            *worst = Neighbor::new(neigh, dist);
+                        }
                     }
 
-                    if top_candidates.len() > ef {
-                        top_candidates.pop();
-                    }
-
-                    if !top_candidates.is_empty() {
-                        lower_bound = top_candidates.peek().unwrap()._distance;
+                    if let Some(worst) = top_candidates.peek() {
+                        lower_bound = worst._distance;
                     }
                 }
-            });
+            }
         }
 
         top_candidates
@@ -388,7 +390,7 @@ impl<E: node::FloatElement, T: node::IdxType> HNSWIndex<E, T> {
 
     fn search_knn(
         &self,
-        search_data: &node::Node<E, T>,
+        search_vec: &[E],
         k: usize,
     ) -> Result<BinaryHeap<Neighbor<E, usize>>, &'static str> {
         let mut top_candidate: BinaryHeap<Neighbor<E, usize>> = BinaryHeap::new();
@@ -396,7 +398,8 @@ impl<E: node::FloatElement, T: node::IdxType> HNSWIndex<E, T> {
             return Ok(top_candidate);
         }
         let mut cur_id = self._root_id;
-        let mut cur_dist = self.get_distance_from_vec(self.get_data(cur_id), search_data);
+        let mut cur_dist =
+            self.get_distance_from_slice(self.get_data(cur_id).vectors(), search_vec);
         let mut cur_level = self._cur_level;
         loop {
             let mut changed = true;
@@ -410,7 +413,8 @@ impl<E: node::FloatElement, T: node::IdxType> HNSWIndex<E, T> {
                     if *neigh > self._max_item {
                         return Err("cand error");
                     }
-                    let dist = self.get_distance_from_vec(self.get_data(cur_id), search_data);
+                    let dist =
+                        self.get_distance_from_slice(self.get_data(cur_id).vectors(), search_vec);
                     if dist < cur_dist {
                         cur_dist = dist;
                         cur_id = *neigh;
@@ -430,7 +434,7 @@ impl<E: node::FloatElement, T: node::IdxType> HNSWIndex<E, T> {
             k
         };
 
-        top_candidate = self.search_layer(cur_id, search_data, 0, search_range, self._has_removed);
+        top_candidate = self.search_layer(cur_id, search_vec, 0, search_range, self._has_removed);
         while top_candidate.len() > k {
             top_candidate.pop();
         }
@@ -612,23 +616,28 @@ impl<E: node::FloatElement, T: node::IdxType> ann_index::ANNIndex<E, T> for HNSW
     }
 
     fn node_search_k(&self, item: &node::Node<E, T>, k: usize) -> Vec<(node::Node<E, T>, E)> {
+        let mut ret: BinaryHeap<Neighbor<E, usize>> = self.search_knn(item.vectors(), k).unwrap();
+        let mut result: Vec<(node::Node<E, T>, E)> = Vec::with_capacity(ret.len());
+        while let Some(top) = ret.pop() {
+            result.push((*self._nodes[top.idx()].clone(), top.distance()));
+        }
+        result.reverse();
+        result
+    }
+
+    fn search(&self, item: &[E], k: usize) -> Vec<T> {
+        assert_eq!(item.len(), self._dimension);
+        for e in item.iter() {
+            if e.is_nan() || e.is_infinite() {
+                panic!("invalid float element");
+            }
+        }
         let mut ret: BinaryHeap<Neighbor<E, usize>> = self.search_knn(item, k).unwrap();
-        let mut result: Vec<(node::Node<E, T>, E)> = Vec::with_capacity(k);
-        let mut result_idx: Vec<(usize, E)> = Vec::with_capacity(k);
-        while !ret.is_empty() {
-            let top = ret.peek().unwrap();
-            let top_idx = top.idx();
-            let top_distance = top.distance();
-            ret.pop();
-            result_idx.push((top_idx, top_distance))
+        let mut result: Vec<T> = Vec::with_capacity(ret.len());
+        while let Some(top) = ret.pop() {
+            result.push(self._nodes[top.idx()].idx().as_ref().unwrap().clone());
         }
-        for i in 0..result_idx.len() {
-            let cur_id = result_idx.len() - i - 1;
-            result.push((
-                *self._nodes[result_idx[cur_id].0].clone(),
-                result_idx[cur_id].1,
-            ));
-        }
+        result.reverse();
         result
     }
 
@@ -716,5 +725,108 @@ impl<E: node::FloatElement + DeserializeOwned, T: node::IdxType + DeserializeOwn
         file.write_all(&encoded_bytes)
             .unwrap_or_else(|_| panic!("unable to write file {:?}", path));
         Result::Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ann_index::ANNIndex;
+
+    fn build_deterministic_hnsw(
+        dim: usize,
+        n: usize,
+        ef_search: usize,
+    ) -> (HNSWIndex<f32, usize>, Vec<Vec<f32>>) {
+        let mut idx = HNSWIndex::<f32, usize>::new(
+            dim,
+            &HNSWParams::<f32>::default()
+                .max_item(n + 16)
+                .n_neighbor(16)
+                .n_neighbor0(32)
+                .ef_build(64)
+                .ef_search(ef_search),
+        );
+        let mut vecs = Vec::with_capacity(n);
+        for i in 0..n {
+            let v: Vec<f32> = (0..dim)
+                .map(|j| (((i * 31 + j * 17 + 3) % 997) as f32 - 498.0) * 0.125)
+                .collect();
+            idx.add(&v, i).unwrap();
+            vecs.push(v);
+        }
+        idx.build(metrics::Metric::Euclidean).unwrap();
+        (idx, vecs)
+    }
+
+    #[test]
+    fn test_hnsw_search_matches_search_nodes() {
+        for &(dim, ef) in &[(8usize, 16usize), (64usize, 32usize)] {
+            let (idx, vecs) = build_deterministic_hnsw(dim, 120, ef);
+            for &k in &[1usize, 10, ef + 5] {
+                let mut self_hits = 0usize;
+                for (i, q) in vecs.iter().enumerate().take(25) {
+                    let ids = idx.search(q, k);
+                    let nodes = idx.search_nodes(q, k);
+                    let node_ids: Vec<usize> =
+                        nodes.iter().map(|(n, _)| n.idx().unwrap()).collect();
+                    assert_eq!(ids, node_ids, "mismatch for dim={} k={}", dim, k);
+                    assert_eq!(ids.len(), k);
+                    if ids[0] == i && nodes[0].1 == 0.0 {
+                        self_hits += 1;
+                    }
+                    for w in nodes.windows(2) {
+                        assert!(w[0].1 <= w[1].1, "results not sorted by distance");
+                    }
+                }
+                assert!(
+                    self_hits >= 22,
+                    "self-query top-1 recall too low for dim={} k={}: {}/25",
+                    dim,
+                    k,
+                    self_hits
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid float element")]
+    fn test_hnsw_search_rejects_nan() {
+        let (idx, _) = build_deterministic_hnsw(8, 20, 16);
+        let q = [f32::NAN; 8];
+        let _ = idx.search(&q, 5);
+    }
+
+    #[test]
+    fn test_hnsw_search_with_deletion() {
+        let mut idx = HNSWIndex::<f32, usize>::new(
+            16,
+            &HNSWParams::<f32>::default()
+                .max_item(256)
+                .n_neighbor(8)
+                .n_neighbor0(16)
+                .ef_build(32)
+                .ef_search(24)
+                .has_deletion(true),
+        );
+        let mut vecs = Vec::with_capacity(80);
+        for i in 0..80 {
+            let v: Vec<f32> = (0..16).map(|j| ((i * 13 + j * 7) % 41) as f32).collect();
+            idx.add(&v, i).unwrap();
+            vecs.push(v);
+        }
+        idx.build(metrics::Metric::Euclidean).unwrap();
+        idx.delete_id(0).unwrap();
+        idx.delete_id(5).unwrap();
+        let ids = idx.search(&vecs[5], 10);
+        assert!(!ids.contains(&0));
+        assert!(!ids.contains(&5));
+        let node_ids: Vec<usize> = idx
+            .search_nodes(&vecs[5], 10)
+            .iter()
+            .map(|(n, _)| n.idx().unwrap())
+            .collect();
+        assert_eq!(ids, node_ids);
     }
 }
